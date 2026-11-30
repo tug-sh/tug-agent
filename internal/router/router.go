@@ -82,12 +82,20 @@ func (router *Router) Install(ctx context.Context, imageOverride string) ([]stri
 		return transcript.Lines(), err
 	}
 
-	transcript.Addf("Starting TugRouter container %s...", containerName)
+	networkName := strings.TrimSpace(router.spec.Network)
+	if networkName == "" {
+		networkName = "tug-edge"
+	}
+	if err := router.docker.EnsureNetwork(ctx, networkName); err != nil {
+		transcript.Addf("Warning: could not ensure network %s: %v", networkName, err)
+	}
+
+	transcript.Addf("Starting TugRouter container %s on network %s...", containerName, networkName)
 	transcript.Addf("Using image %s", image)
 	output, runErr := router.docker.RunContainer(ctx, docker.ContainerSpec{
 		Name:          containerName,
 		Image:         image,
-		Network:       router.spec.Network,
+		Network:       networkName,
 		RestartPolicy: router.spec.RestartPolicy,
 		Labels: map[string]string{
 			labelKeyApp:     appLabel,

@@ -44,6 +44,22 @@ func (router *Router) ConfigureRoute(ctx context.Context, request RouteRequest) 
 	if resolveErr != nil {
 		return transcript.Lines(), ErrNotInstalled
 	}
+
+	// Ensure both TugRouter and the target container share a user-defined Docker
+	// bridge network so Caddy can resolve the target container name via Docker DNS.
+	networkName := strings.TrimSpace(router.spec.Network)
+	if networkName == "" {
+		networkName = "tug-edge"
+	}
+	_ = router.docker.ConnectNetwork(ctx, networkName, containerName)
+	if desired.Target != "" {
+		if err := router.docker.ConnectNetwork(ctx, networkName, desired.Target); err != nil {
+			transcript.Addf("Note: could not attach %s to %s: %v", desired.Target, networkName, err)
+		} else {
+			transcript.Addf("Connected %s and %s via network %s.", containerName, desired.Target, networkName)
+		}
+	}
+
 	routes, err := router.loadRoutes(containerName)
 	if err != nil {
 		return transcript.Lines(), err

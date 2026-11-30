@@ -48,6 +48,7 @@ type Config struct {
 // can be overridden per host through the TUG_ROUTER_* variables.
 const (
 	defaultRouterImage      = "caddy:2"
+	defaultRouterNetwork    = "tug-edge"
 	defaultRouterHTTPPort   = 80
 	defaultRouterHTTPSPort  = 443
 	defaultRouterConfigPath = "/etc/caddy/Caddyfile"
@@ -108,7 +109,7 @@ func Load() Config {
 		OutboxPath:         envOrDefault("TUG_AGENT_OUTBOX_PATH", ""),
 		CommandInboxPath:   envOrDefault("TUG_AGENT_COMMAND_INBOX_PATH", ""),
 		RouterImage:        envOrDefault("TUG_ROUTER_IMAGE", defaultRouterImage),
-		RouterNetwork:      envOrDefault("TUG_ROUTER_NETWORK", ""),
+		RouterNetwork:      envOrDefault("TUG_ROUTER_NETWORK", defaultRouterNetwork),
 		RouterHTTPPort:     envPortOrDefault("TUG_ROUTER_HTTP_PORT", defaultRouterHTTPPort),
 		RouterHTTPSPort:    envPortOrDefault("TUG_ROUTER_HTTPS_PORT", defaultRouterHTTPSPort),
 		RouterConfigPath:   envOrDefault("TUG_ROUTER_CONFIG_PATH", defaultRouterConfigPath),

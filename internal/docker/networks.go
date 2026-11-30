@@ -57,3 +57,18 @@ func (manager *Manager) DeleteNetwork(ctx context.Context, name string) ([]strin
 	}
 	return transcript.Done("Network removed.")
 }
+
+// ConnectNetwork attaches a container to a network (idempotent if already connected).
+func (manager *Manager) ConnectNetwork(ctx context.Context, networkName, containerName string) error {
+	networkName = strings.TrimSpace(networkName)
+	containerName = strings.TrimSpace(containerName)
+	if networkName == "" || containerName == "" {
+		return nil
+	}
+	_ = manager.EnsureNetwork(ctx, networkName)
+	out, err := combined(ctx, "network", "connect", networkName, containerName)
+	if err != nil && !strings.Contains(strings.ToLower(out), "already exists") {
+		return fmt.Errorf("cannot connect %s to network %s: %s: %w", containerName, networkName, strings.TrimSpace(out), err)
+	}
+	return nil
+}
