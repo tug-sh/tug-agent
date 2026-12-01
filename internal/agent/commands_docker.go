@@ -59,6 +59,7 @@ func (runtime *Runtime) handleContainerAction(request commandRequest) ([]string,
 		request.command.Action,
 		request.command.RemoveVolumes,
 		request.command.RemoveImage,
+		request.command.ScaleSwarmToZero,
 	)
 	if err != nil {
 		return nil, err

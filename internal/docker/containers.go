@@ -58,7 +58,7 @@ func (manager *Manager) listContainers(
 		"ps",
 		"-a",
 		"--format",
-		"{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Status}}\t{{.Networks}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"tug.app\"}}",
+		"{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Status}}\t{{.Networks}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"tug.app\"}}\t{{.Label \"com.docker.swarm.service.name\"}}",
 	)
 	if err != nil {
 		return nil, err
@@ -96,25 +96,44 @@ func (manager *Manager) listContainers(
 		if len(parts) > 7 {
 			app = strings.TrimSpace(parts[7])
 		}
+		swarmService := ""
+		if len(parts) > 8 {
+			swarmService = strings.TrimSpace(parts[8])
+		}
 
 		logsPreview := []string{}
 		if includeLogsPreview {
 			logsPreview, _ = manager.GetLogsPreview(ctx, containerID, defaultLogsPreviewLines)
 		}
 		containers = append(containers, protocol.HandshakeContainer{
-			ID:          containerID,
-			Name:        name,
-			Image:       image,
-			Ports:       ports,
-			Status:      status,
-			Networks:    networks,
-			ProjectID:   projectID,
-			App:         app,
-			LogsPreview: logsPreview,
+			ID:           containerID,
+			Name:         name,
+			Image:        image,
+			Ports:        ports,
+			Status:       status,
+			Networks:     networks,
+			ProjectID:    projectID,
+			App:          app,
+			SwarmService: swarmService,
+			LogsPreview:  logsPreview,
 		})
 	}
 
 	return containers, nil
+}
+
+// SwarmServiceName returns the Docker Swarm service name owning a container
+// (from label com.docker.swarm.service.name), or an empty string if standalone.
+func (manager *Manager) SwarmServiceName(ctx context.Context, containerID string) string {
+	out, err := output(ctx, "inspect", "--format={{index .Config.Labels \"com.docker.swarm.service.name\"}}", containerID)
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSpace(out)
+	if name == "<no value>" {
+		return ""
+	}
+	return name
 }
 
 func (manager *Manager) ControlContainer(
@@ -123,6 +142,7 @@ func (manager *Manager) ControlContainer(
 	action string,
 	removeVolumes bool,
 	removeImage bool,
+	scaleSwarmToZero bool,
 ) error {
 	containerID = strings.TrimSpace(containerID)
 	action = strings.TrimSpace(strings.ToLower(action))
@@ -131,6 +151,18 @@ func (manager *Manager) ControlContainer(
 	}
 	if action != "start" && action != "stop" && action != "restart" && action != "remove" {
 		return fmt.Errorf("unsupported action %s", action)
+	}
+
+	// If stopping a Docker Swarm task and the user opted to scale the Swarm
+	// service to 0, run `docker service scale <service>=0` so Swarm does not
+	// immediately respawn a replacement copy.
+	if action == "stop" && scaleSwarmToZero {
+		if svcName := manager.SwarmServiceName(ctx, containerID); svcName != "" {
+			if result, err := combined(ctx, "service", "scale", svcName+"=0"); err != nil {
+				return fmt.Errorf("docker service scale %s=0 failed: %s: %w", svcName, strings.TrimSpace(result), err)
+			}
+			return nil
+		}
 	}
 
 	var imageName string

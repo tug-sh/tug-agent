@@ -205,12 +205,13 @@ func (runtime *Runtime) publishContainerDelta(conn *websocket.Conn, item protoco
 	}
 
 	delta := protocol.ContainerDelta{
-		ID:     containerID,
-		Name:   strings.TrimSpace(item.Name),
-		Status: strings.TrimSpace(item.Status),
-		Image:  strings.TrimSpace(item.Image),
-		Ports:  strings.TrimSpace(item.Ports),
-		App:    strings.TrimSpace(item.App),
+		ID:           containerID,
+		Name:         strings.TrimSpace(item.Name),
+		Status:       strings.TrimSpace(item.Status),
+		Image:        strings.TrimSpace(item.Image),
+		Ports:        strings.TrimSpace(item.Ports),
+		App:          strings.TrimSpace(item.App),
+		SwarmService: strings.TrimSpace(item.SwarmService),
 	}
 	if err := runtime.emitSignal(conn, protocol.EntityContainer, protocol.ActionStatusChanged, delta); err != nil {
 		runtime.log.Debug("cannot send a container delta: %v", err)
