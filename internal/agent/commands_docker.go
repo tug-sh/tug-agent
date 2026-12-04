@@ -35,7 +35,7 @@ func (runtime *Runtime) handleDockerDiskUsage(request commandRequest) ([]string,
 }
 
 func (runtime *Runtime) handleDockerPrune(request commandRequest) ([]string, error) {
-	return runtime.dockerManager.Prune(request.ctx)
+	return runtime.dockerManager.Prune(request.ctx, request.command.PruneOptions)
 }
 
 func (runtime *Runtime) handleContainerAction(request commandRequest) ([]string, error) {

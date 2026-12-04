@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"tug.sh/pkg/protocol"
 )
 
 type DiskUsageItem struct {
@@ -31,13 +33,65 @@ type rawDiskUsageJSONItem struct {
 	Reclaimable string `json:"Reclaimable"`
 }
 
-func (manager *Manager) Prune(ctx context.Context) ([]string, error) {
-	pruned, err := combined(ctx, "system", "prune", "-f")
-	lines := strings.Split(strings.TrimSpace(pruned), "\n")
-	if err != nil {
-		return lines, fmt.Errorf("docker system prune failed: %s: %w", pruned, err)
+// BuildPruneCommands translates PruneOptions into the minimal sequence of
+// `docker ...` argument lists. A nil options pointer defaults to the standard
+// `docker system prune -f`.
+func BuildPruneCommands(opts *protocol.PruneOptions) [][]string {
+	if opts == nil {
+		return [][]string{{"system", "prune", "-f"}}
 	}
-	return lines, nil
+	images := opts.Images || opts.AllImages
+	if opts.Containers && images && opts.BuildCache && opts.Networks {
+		args := []string{"system", "prune", "-f"}
+		if opts.AllImages {
+			args = append(args, "--all")
+		}
+		if opts.Volumes {
+			args = append(args, "--volumes")
+		}
+		return [][]string{args}
+	}
+
+	var cmds [][]string
+	if opts.Containers {
+		cmds = append(cmds, []string{"container", "prune", "-f"})
+	}
+	if opts.AllImages {
+		cmds = append(cmds, []string{"image", "prune", "-a", "-f"})
+	} else if opts.Images {
+		cmds = append(cmds, []string{"image", "prune", "-f"})
+	}
+	if opts.Networks {
+		cmds = append(cmds, []string{"network", "prune", "-f"})
+	}
+	if opts.BuildCache {
+		cmds = append(cmds, []string{"builder", "prune", "-f"})
+	}
+	if opts.Volumes {
+		cmds = append(cmds, []string{"volume", "prune", "-f"})
+	}
+	return cmds
+}
+
+func (manager *Manager) Prune(ctx context.Context, opts *protocol.PruneOptions) ([]string, error) {
+	cmds := BuildPruneCommands(opts)
+	if len(cmds) == 0 {
+		return []string{"No prune targets selected."}, nil
+	}
+
+	var allLines []string
+	for _, args := range cmds {
+		allLines = append(allLines, "$ docker "+strings.Join(args, " "))
+		pruned, err := combined(ctx, args...)
+		trimmed := strings.TrimSpace(pruned)
+		if trimmed != "" {
+			allLines = append(allLines, strings.Split(trimmed, "\n")...)
+		}
+		if err != nil {
+			return allLines, fmt.Errorf("docker %s failed: %s: %w", strings.Join(args, " "), pruned, err)
+		}
+	}
+	return allLines, nil
 }
 
 func (manager *Manager) DiskUsage(ctx context.Context) (DiskUsageReport, error) {

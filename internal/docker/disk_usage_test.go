@@ -1,6 +1,11 @@
 package docker
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"tug.sh/pkg/protocol"
+)
 
 func TestParseDiskUsageLine(t *testing.T) {
 	tests := []struct {
@@ -108,5 +113,57 @@ func TestParseDiskUsageLineSkipsNonData(t *testing.T) {
 		if _, ok := parseDiskUsageLine(line); ok {
 			t.Errorf("expected %q to be skipped", line)
 		}
+	}
+}
+
+func TestBuildPruneCommands(t *testing.T) {
+	tests := []struct {
+		name string
+		opts *protocol.PruneOptions
+		want [][]string
+	}{
+		{
+			name: "nil defaults to safe system prune",
+			opts: nil,
+			want: [][]string{{"system", "prune", "-f"}},
+		},
+		{
+			name: "standard combination collapses to system prune",
+			opts: &protocol.PruneOptions{Containers: true, Images: true, BuildCache: true, Networks: true},
+			want: [][]string{{"system", "prune", "-f"}},
+		},
+		{
+			name: "system prune with all and volumes",
+			opts: &protocol.PruneOptions{Containers: true, Images: true, AllImages: true, BuildCache: true, Networks: true, Volumes: true},
+			want: [][]string{{"system", "prune", "-f", "--all", "--volumes"}},
+		},
+		{
+			name: "granular subset runs individual subcommands",
+			opts: &protocol.PruneOptions{Images: true, BuildCache: true, Volumes: true},
+			want: [][]string{
+				{"image", "prune", "-f"},
+				{"builder", "prune", "-f"},
+				{"volume", "prune", "-f"},
+			},
+		},
+		{
+			name: "all images supersedes dangling images",
+			opts: &protocol.PruneOptions{Images: true, AllImages: true},
+			want: [][]string{{"image", "prune", "-a", "-f"}},
+		},
+		{
+			name: "empty selection yields no commands",
+			opts: &protocol.PruneOptions{},
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := BuildPruneCommands(tt.opts)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("BuildPruneCommands(%+v) = %v, want %v", tt.opts, got, tt.want)
+			}
+		})
 	}
 }
