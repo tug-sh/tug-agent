@@ -20,7 +20,7 @@ const (
 	deployTimeout             = 2 * time.Minute
 	snapshotPullTimeout       = 20 * time.Second
 	serverResetTimeout        = 15 * time.Second
-	migrationPreflightTimeout = 25 * time.Second
+	migrationPreflightTimeout = 20 * time.Second
 	defaultLogsTailLines      = 200
 	maxLogsTailLines          = 2000
 )

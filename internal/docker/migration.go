@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -102,7 +103,9 @@ func findStandardSudoUser() (string, string, int, int) {
 }
 
 func isRootSSHAllowed() bool {
-	cmd := execCommandContext(context.Background(), "sshd", "-T")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := execCommandContext(ctx, "sshd", "-T")
 	if out, err := cmd.Output(); err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			parts := strings.SplitN(strings.TrimSpace(line), " ", 2)
@@ -145,7 +148,7 @@ func CheckMigrationReachable(ctx context.Context, targetIP string, targetSSHPort
 	}
 	addr := net.JoinHostPort(targetIP, strconv.Itoa(targetSSHPort))
 
-	dialer := net.Dialer{Timeout: 15 * time.Second}
+	dialer := net.Dialer{Timeout: 6 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -213,7 +216,7 @@ func CheckMigrationConnectivity(ctx context.Context, targetIP string, targetSSHP
 		"-o", "NumberOfPasswordPrompts=0",
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
-		"-o", "ConnectTimeout=10",
+		"-o", "ConnectTimeout=8",
 		fmt.Sprintf("%s@%s", sshUser, targetIP),
 		remote,
 	}
@@ -357,8 +360,8 @@ func (manager *Manager) MigrateContainerToTarget(
 		targetSSHPort = 22
 	}
 
-	// 1. Get container info (name, image, ports, restart policy, labels)
-	note("Inspecting container %s...", containerID)
+	// 1. Inspect container info (name, ports, restart policy, labels) and commit snapshot
+	note("[step:snapshot] Inspecting container %s...", containerID)
 	var runFlags []string
 	containerName := containerID
 
@@ -411,37 +414,46 @@ func (manager *Manager) MigrateContainerToTarget(
 		containerName = strings.TrimPrefix(strings.TrimSpace(name), "/")
 	}
 
-	// 2. Stop container on source
-	note("Stopping container %s on source...", containerName)
-	_, _ = combined(ctx, "stop", containerID)
-
-	// 3. Commit container to temporary image tag
+	// 2. Commit container to temporary image tag (source stays online until target is verified healthy)
 	tempImageTag := fmt.Sprintf("tug-migrated-%s:%d", containerID, time.Now().Unix())
-	note("Committing container to image %s...", tempImageTag)
+	note("[step:snapshot] Committing container %s to snapshot image %s...", containerName, tempImageTag)
 	if out, err := combined(ctx, "commit", containerID, tempImageTag); err != nil {
 		return fmt.Errorf("failed to commit container image: %w\n%s", err, strings.TrimSpace(out))
 	}
-	defer func() {
-		_, _ = combined(ctx, "rmi", tempImageTag)
-	}()
+	cleanedTempImage := false
+	cleanupTempImage := func() {
+		if !cleanedTempImage {
+			cleanedTempImage = true
+			_, _ = combined(ctx, "rmi", tempImageTag)
+		}
+	}
+	defer cleanupTempImage()
 
 	var imageSizeBytes int64
 	if szStr, err := output(ctx, "image", "inspect", "--format={{.Size}}", tempImageTag); err == nil {
 		_, _ = fmt.Sscanf(strings.TrimSpace(szStr), "%d", &imageSizeBytes)
 	}
 	if imageSizeBytes > 0 {
-		note("Committed image size: %.1f MB. Initiating SSH stream...", float64(imageSizeBytes)/(1024*1024))
+		note("[step:transfer] Committed image size: %.1f MB. Streaming to %s:%d...", float64(imageSizeBytes)/(1024*1024), targetIP, targetSSHPort)
+	} else {
+		note("[step:transfer] Streaming image to %s:%d...", targetIP, targetSSHPort)
 	}
 
-	// 4. Write ephemeral private key to temp file
+	// 3. Write ephemeral private key to temp file
 	keyPath := fmt.Sprintf("/tmp/tug_mig_key_%s", containerID)
 	if err := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); err != nil {
 		return fmt.Errorf("failed to write ephemeral private key: %w", err)
 	}
-	defer os.Remove(keyPath)
+	cleanedKey := false
+	cleanupKey := func() {
+		if !cleanedKey {
+			cleanedKey = true
+			_ = os.Remove(keyPath)
+		}
+	}
+	defer cleanupKey()
 
-	// 5. Stream image to target VPS and run it
-	note("Streaming image to %s:%d and restoring...", targetIP, targetSSHPort)
+	// 4. Stream image to target VPS, start container, and verify health
 	runFlagsStr := ""
 	if len(runFlags) > 0 {
 		runFlagsStr = " " + strings.Join(runFlags, " ")
@@ -449,14 +461,19 @@ func (manager *Manager) MigrateContainerToTarget(
 
 	remoteRunCmd := fmt.Sprintf(
 		`docker load && `+
+			`echo "STEP:start_target" && `+
 			`(docker rm -f %s 2>/dev/null || true) && `+
 			`CID=$(docker run -d --name %s%s %s) && `+
 			`echo "RESTORED_CID:$CID" && `+
+			`echo "STEP:verify_health" && `+
 			`sleep 2 && `+
 			`STATUS=$(docker inspect --format='{{.State.Status}}' "$CID" 2>/dev/null || echo "unknown") && `+
+			`HEALTH=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2>/dev/null || echo "none") && `+
+			`TRIES=0; while [ "$HEALTH" = "starting" ] && [ "$TRIES" -lt 5 ]; do sleep 2; TRIES=$((TRIES+1)); HEALTH=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2>/dev/null || echo "none"); STATUS=$(docker inspect --format='{{.State.Status}}' "$CID" 2>/dev/null || echo "unknown"); done && `+
 			`echo "RESTORED_STATUS:$STATUS" && `+
-			`if [ "$STATUS" != "running" ]; then `+
-			`echo "CONTAINER_ERROR: container failed to start (status: $STATUS)"; `+
+			`echo "RESTORED_HEALTH:$HEALTH" && `+
+			`if [ "$STATUS" != "running" ] || [ "$HEALTH" = "unhealthy" ]; then `+
+			`echo "CONTAINER_ERROR: container failed health verification (status: $STATUS, health: $HEALTH)"; `+
 			`docker logs --tail 25 "$CID" 2>&1; `+
 			`exit 1; `+
 			`fi`,
@@ -478,13 +495,20 @@ func (manager *Manager) MigrateContainerToTarget(
 
 	var sshOut bytes.Buffer
 	var saveErr bytes.Buffer
-	cmdSSH.Stdout = &sshOut
-	cmdSSH.Stderr = &sshOut
 	cmdSave.Stderr = &saveErr
+
+	sshOutReader, sshOutWriter, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("failed to create ssh output pipe: %w", err)
+	}
+	cmdSSH.Stdout = sshOutWriter
+	cmdSSH.Stderr = sshOutWriter
 
 	// Pipe docker save directly to ssh with live progress logging
 	pipeReader, pipeWriter, err := os.Pipe()
 	if err != nil {
+		sshOutReader.Close()
+		sshOutWriter.Close()
 		return fmt.Errorf("failed to create pipe: %w", err)
 	}
 
@@ -500,14 +524,48 @@ func (manager *Manager) MigrateContainerToTarget(
 	if err := cmdSave.Start(); err != nil {
 		pipeReader.Close()
 		pipeWriter.Close()
+		sshOutReader.Close()
+		sshOutWriter.Close()
 		return fmt.Errorf("failed to start docker save: %w", err)
 	}
 
 	if err := cmdSSH.Start(); err != nil {
 		pipeReader.Close()
 		pipeWriter.Close()
+		sshOutReader.Close()
+		sshOutWriter.Close()
 		return fmt.Errorf("failed to start ssh transfer: %w", err)
 	}
+	// Close parent copy of sshOutWriter so scanner sees EOF when ssh exits
+	sshOutWriter.Close()
+
+	// Stream remote step markers live while accumulating full output for errors
+	var restoredCID, restoredStatus, restoredHealth string
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		scanner := bufio.NewScanner(sshOutReader)
+		for scanner.Scan() {
+			rawLine := scanner.Text()
+			sshOut.WriteString(rawLine)
+			sshOut.WriteByte('\n')
+			l := strings.TrimSpace(rawLine)
+			switch {
+			case l == "STEP:start_target":
+				note("[step:start_target] Starting container %s on target VPS...", containerName)
+			case l == "STEP:verify_health":
+				note("[step:verify_health] Verifying container status & health on target VPS...")
+			case strings.HasPrefix(l, "RESTORED_CID:"):
+				restoredCID = strings.TrimPrefix(l, "RESTORED_CID:")
+			case strings.HasPrefix(l, "RESTORED_STATUS:"):
+				restoredStatus = strings.TrimPrefix(l, "RESTORED_STATUS:")
+			case strings.HasPrefix(l, "RESTORED_HEALTH:"):
+				restoredHealth = strings.TrimPrefix(l, "RESTORED_HEALTH:")
+			case strings.HasPrefix(l, "Loaded image:"):
+				note("%s", l)
+			}
+		}
+	}()
 
 	// Wait for save to finish, then close the writer so ssh reads EOF
 	saveDone := make(chan error, 1)
@@ -519,6 +577,8 @@ func (manager *Manager) MigrateContainerToTarget(
 
 	sshErr := cmdSSH.Wait()
 	pipeReader.Close()
+	<-outDone
+	sshOutReader.Close()
 	saveWaitErr := <-saveDone
 
 	if sshErr != nil {
@@ -532,19 +592,6 @@ func (manager *Manager) MigrateContainerToTarget(
 		return fmt.Errorf("docker save failed: %w\n%s", saveWaitErr, strings.TrimSpace(saveErr.String()))
 	}
 
-	outStr := strings.TrimSpace(sshOut.String())
-	var restoredCID, restoredStatus string
-	for _, l := range strings.Split(outStr, "\n") {
-		l = strings.TrimSpace(l)
-		if strings.HasPrefix(l, "RESTORED_CID:") {
-			restoredCID = strings.TrimPrefix(l, "RESTORED_CID:")
-		} else if strings.HasPrefix(l, "RESTORED_STATUS:") {
-			restoredStatus = strings.TrimPrefix(l, "RESTORED_STATUS:")
-		} else if strings.HasPrefix(l, "Loaded image:") {
-			note("%s", l)
-		}
-	}
-
 	if restoredCID != "" {
 		shortCID := restoredCID
 		if len(shortCID) > 12 {
@@ -553,14 +600,30 @@ func (manager *Manager) MigrateContainerToTarget(
 		if restoredStatus == "" {
 			restoredStatus = "running"
 		}
-		note("✓ Container %s successfully restored & running on %s (ID: %s, Status: %s).", containerName, targetIP, shortCID, restoredStatus)
+		if restoredHealth != "" && restoredHealth != "none" {
+			note("✓ Container %s verified on %s (ID: %s, Status: %s, Health: %s).", containerName, targetIP, shortCID, restoredStatus, restoredHealth)
+		} else {
+			note("✓ Container %s successfully restored & running on %s (ID: %s, Status: %s).", containerName, targetIP, shortCID, restoredStatus)
+		}
 	}
 
-	// 8. If move mode, remove source container
+	// 5. Stop source container (if move mode)
 	if moveMode {
-		note("Removing container %s from source...", containerName)
-		_, _ = combined(ctx, "rm", "-f", containerID)
+		note("[step:stop_source] Stopping container %s on source VPS...", containerName)
+		_, _ = combined(ctx, "stop", containerID)
+	} else {
+		note("[step:stop_source:skipped] Keeping source container %s running.", containerName)
 	}
+
+	// 6. Clean up source container (if move mode) and temporary snapshot/key files
+	if moveMode {
+		note("[step:cleanup_source] Removing source container %s and temporary files...", containerName)
+		_, _ = combined(ctx, "rm", "-f", containerID)
+	} else {
+		note("[step:cleanup_source] Removing temporary snapshot image and SSH key on source...")
+	}
+	cleanupTempImage()
+	cleanupKey()
 
 	return nil
 }
