@@ -287,6 +287,23 @@ func (runtime *Runtime) handleContainerInspect(request commandRequest) ([]string
 }
 
 func (runtime *Runtime) handlePrepareMigrationTarget(request commandRequest) ([]string, error) {
+	if strings.TrimSpace(request.command.MigrationID) != "" {
+		sshUser, fifoPath, err := docker.PrepareTargetReceiver(
+			request.ctx,
+			request.command.MigrationID,
+			request.command.EphemeralKey,
+			request.command.SSHUser,
+		)
+		if err != nil {
+			return nil, err
+		}
+		request.setPayload(protocol.MigrationTargetPrepared{
+			SSHUser:  sshUser,
+			FIFOPath: fifoPath,
+		})
+		return []string{fmt.Sprintf("Prepared migration FIFO receiver and restricted SSH key for user %q.", sshUser)}, nil
+	}
+
 	sshUser, err := docker.PrepareMigrationTargetKey(request.ctx, request.command.EphemeralKey, request.command.SSHUser)
 	if err != nil {
 		return nil, err
@@ -303,10 +320,16 @@ func (runtime *Runtime) handlePrepareMigrationTarget(request commandRequest) ([]
 func (runtime *Runtime) handleMigrationPreflight(request commandRequest) ([]string, error) {
 	migCtx, cancel := request.withTimeout(migrationPreflightTimeout)
 	defer cancel()
-	// With the ephemeral key present, verify a real SSH login (catches
-	// PermitRootLogin/PubkeyAuthentication and a missing docker); otherwise fall
-	// back to a plain reachability probe.
 	if strings.TrimSpace(request.command.EphemeralKey) != "" {
+		if strings.TrimSpace(request.command.MigrationFIFOPath) != "" {
+			return docker.CheckMigrationTransportConnectivity(
+				migCtx,
+				request.command.TargetIP,
+				request.command.TargetSSHPort,
+				request.command.SSHUser,
+				request.command.EphemeralKey,
+			)
+		}
 		return docker.CheckMigrationConnectivity(
 			migCtx,
 			request.command.TargetIP,
@@ -323,7 +346,7 @@ func (runtime *Runtime) handleMigrateContainerSource(request commandRequest) ([]
 	if err != nil {
 		return nil, err
 	}
-	migCtx, cancel := request.withTimeout(5 * time.Minute)
+	migCtx, cancel := request.withTimeout(15 * time.Minute)
 	defer cancel()
 
 	// Each step is streamed as progress so the task history fills in live, and
@@ -338,6 +361,27 @@ func (runtime *Runtime) handleMigrateContainerSource(request commandRequest) ([]
 			Status:    protocol.StatusRunning,
 			Logs:      []string{line},
 		})
+	}
+
+	if request.command.TransportOnly {
+		containerName, imageTag, runArgs, transportErr := runtime.dockerManager.MigrateContainerTransportOnly(
+			migCtx,
+			containerID,
+			request.command.TargetIP,
+			request.command.TargetSSHPort,
+			request.command.SSHUser,
+			request.command.EphemeralKey,
+			report,
+		)
+		if transportErr != nil {
+			return logs, transportErr
+		}
+		request.setPayload(protocol.MigrationSourceExported{
+			ContainerName: containerName,
+			ImageTag:      imageTag,
+			RunArgs:       runArgs,
+		})
+		return logs, nil
 	}
 
 	err = runtime.dockerManager.MigrateContainerToTarget(
@@ -357,4 +401,41 @@ func (runtime *Runtime) handleMigrateContainerSource(request commandRequest) ([]
 	_ = runtime.sendSnapshot()
 	logs = append(logs, fmt.Sprintf("Migrated container %s to target %s successfully.", containerID, request.command.TargetIP))
 	return logs, nil
+}
+
+func (runtime *Runtime) handleReceiveMigration(request commandRequest) ([]string, error) {
+	migCtx, cancel := request.withTimeout(5 * time.Minute)
+	defer cancel()
+
+	var logs []string
+	report := func(line string) {
+		logs = append(logs, line)
+		runtime.sendProgress(request.conn, protocol.CommandProgress{
+			CommandID: request.command.CommandID,
+			Status:    protocol.StatusRunning,
+			Logs:      []string{line},
+		})
+	}
+
+	if err := docker.FinalizeTargetReceiver(
+		migCtx,
+		request.command.MigrationID,
+		request.command.ContainerName,
+		request.command.MigrationImageTag,
+		request.command.MigrationRunArgs,
+		report,
+	); err != nil {
+		return logs, err
+	}
+
+	_ = runtime.sendSnapshot()
+	return logs, nil
+}
+
+func (runtime *Runtime) handleCleanupMigrationTarget(request commandRequest) ([]string, error) {
+	docker.CleanupTargetReceiver(request.command.MigrationID)
+	if strings.TrimSpace(request.command.EphemeralKey) != "" {
+		_ = docker.CleanupMigrationTargetKey(request.ctx, request.command.EphemeralKey, request.command.SSHUser)
+	}
+	return []string{"Cleaned up temporary migration resources on target."}, nil
 }

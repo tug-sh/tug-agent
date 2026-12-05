@@ -63,7 +63,11 @@ func migrationTargetUser(preferredUser string) (username string, sshDir string, 
 		return u.Username, filepath.Join(u.HomeDir, ".ssh"), uID, gID
 	}
 
-	// If running as root, check if root SSH login is allowed
+	// If running as root, check if sshd restricts logins via AllowUsers or PermitRootLogin.
+	if uName, uSSHDir, uID, gID, restricted := findAllowedSSHUser(); restricted && uName != "" {
+		return uName, uSSHDir, uID, gID
+	}
+
 	rootAllowed := isRootSSHAllowed()
 	if !rootAllowed {
 		if uName, uSSHDir, uID, gID := findStandardSudoUser(); uName != "" {
@@ -72,6 +76,48 @@ func migrationTargetUser(preferredUser string) (username string, sshDir string, 
 	}
 
 	return "root", "/root/.ssh", 0, 0
+}
+
+// findAllowedSSHUser checks sshd's effective AllowUsers setting. When AllowUsers
+// is configured and excludes root, picking an explicitly allowed user ensures
+// the SSH transport tunnel is accepted by sshd.
+func findAllowedSSHUser() (username, sshDir string, uid, gid int, restricted bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := execCommandContext(ctx, "sshd", "-T").Output()
+	if err != nil {
+		return "", "", -1, -1, false
+	}
+	var allowed []string
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "allowusers") {
+			allowed = append(allowed, fields[1:]...)
+		}
+	}
+	if len(allowed) == 0 {
+		return "", "", -1, -1, false
+	}
+	for _, entry := range allowed {
+		// Strip optional @host pattern (e.g. ubuntu@10.0.0.*)
+		name := strings.SplitN(entry, "@", 2)[0]
+		if name == "root" && isRootSSHAllowed() {
+			return "root", "/root/.ssh", 0, 0, true
+		}
+	}
+	for _, entry := range allowed {
+		name := strings.SplitN(entry, "@", 2)[0]
+		if strings.ContainsAny(name, "*?") {
+			continue
+		}
+		if u, err := user.Lookup(name); err == nil {
+			var uID, gID int
+			_, _ = fmt.Sscanf(u.Uid, "%d", &uID)
+			_, _ = fmt.Sscanf(u.Gid, "%d", &gID)
+			return u.Username, filepath.Join(u.HomeDir, ".ssh"), uID, gID, true
+		}
+	}
+	return "", "", -1, -1, true
 }
 
 func findStandardSudoUser() (string, string, int, int) {
@@ -256,6 +302,75 @@ func CheckMigrationConnectivity(ctx context.Context, targetIP string, targetSSHP
 	return nil, fmt.Errorf("could not open an SSH session to the target as %s: %s. Setup guide: %s", sshUser, detail, migrationDocsURL)
 }
 
+// CheckMigrationTransportConnectivity verifies that the source can reach the
+// target's SSH port and authenticate with the restricted ephemeral key using
+// the "probe" command. No Docker permissions are required on the SSH user
+// because the target tug-agent executes Docker directly.
+func CheckMigrationTransportConnectivity(ctx context.Context, targetIP string, targetSSHPort int, sshUser, ephemeralPrivateKey string) ([]string, error) {
+	targetIP = strings.TrimSpace(targetIP)
+	sshUser = strings.TrimSpace(sshUser)
+	ephemeralPrivateKey = strings.TrimSpace(ephemeralPrivateKey)
+	if targetIP == "" {
+		return nil, fmt.Errorf("target_ip is required")
+	}
+	if targetSSHPort <= 0 {
+		targetSSHPort = 22
+	}
+	if sshUser == "" {
+		sshUser = "root"
+	}
+	if ephemeralPrivateKey == "" {
+		return CheckMigrationReachable(ctx, targetIP, targetSSHPort)
+	}
+	if _, err := CheckMigrationReachable(ctx, targetIP, targetSSHPort); err != nil {
+		return nil, err
+	}
+
+	keyPath := filepath.Join(os.TempDir(), fmt.Sprintf("tug_mig_probe_%d", time.Now().UnixNano()))
+	if err := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); err != nil {
+		return nil, fmt.Errorf("failed to write probe key: %w", err)
+	}
+	defer os.Remove(keyPath)
+
+	const okMarker = "TUG_MIG_OK"
+	args := []string{
+		"-p", strconv.Itoa(targetSSHPort),
+		"-i", keyPath,
+		"-o", "BatchMode=yes",
+		"-o", "NumberOfPasswordPrompts=0",
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "ConnectTimeout=8",
+		fmt.Sprintf("%s@%s", sshUser, targetIP),
+		"probe",
+	}
+
+	var out bytes.Buffer
+	cmd := execCommandContext(ctx, "ssh", args...)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	runErr := cmd.Run()
+	combined := strings.TrimSpace(out.String())
+
+	if runErr == nil && strings.Contains(combined, okMarker) {
+		return []string{fmt.Sprintf("SSH transport tunnel to %s@%s:%d verified.", sshUser, targetIP, targetSSHPort)}, nil
+	}
+
+	lower := strings.ToLower(combined)
+	if strings.Contains(lower, "permission denied") || strings.Contains(lower, "publickey") {
+		return nil, fmt.Errorf(
+			"the target refused the migration key for user %q. On the target, allow SSH key login for that user (or set an allowed SSH user in Advanced SSH options). Setup guide: %s",
+			sshUser, migrationDocsURL,
+		)
+	}
+
+	detail := sshNoise(combined)
+	if detail == "" {
+		detail = "no output from ssh"
+	}
+	return nil, fmt.Errorf("could not open an SSH transport tunnel to the target as %s: %s. Setup guide: %s", sshUser, detail, migrationDocsURL)
+}
+
 // PrepareMigrationTargetKey adds the ephemeral public key to the target user's
 // authorized_keys on the target VPS and returns the username the source must log
 // in as.
@@ -323,7 +438,11 @@ func CleanupMigrationTargetKey(ctx context.Context, ephemeralPublicKey string, p
 		}
 	}
 
-	return os.WriteFile(authKeysPath, []byte(strings.Join(filtered, "\n")), 0600)
+	contentOut := strings.Join(filtered, "\n")
+	if contentOut != "" {
+		contentOut += "\n"
+	}
+	return os.WriteFile(authKeysPath, []byte(contentOut), 0600)
 }
 
 // MigrateContainerToTarget exports, transfers via SCP/SSH, and restores a
