@@ -23,7 +23,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 	sshUser string,
 	ephemeralPrivateKey string,
 	report func(string),
-) (containerName string, tempImageTag string, runArgs []string, err error) {
+) (containerName string, tempImageTag string, originalImage string, runArgs []string, err error) {
 	note := func(format string, args ...any) {
 		if report != nil {
 			report(fmt.Sprintf(format, args...))
@@ -38,13 +38,13 @@ func (manager *Manager) MigrateContainerTransportOnly(
 		sshUser = "root"
 	}
 	if containerID == "" || targetIP == "" || ephemeralPrivateKey == "" {
-		return "", "", nil, fmt.Errorf("container_id, target_ip, and ephemeral_key are required")
+		return "", "", "", nil, fmt.Errorf("container_id, target_ip, and ephemeral_key are required")
 	}
 	if targetSSHPort <= 0 {
 		targetSSHPort = 22
 	}
 
-	// 1. Inspect container info (name, ports, restart policy, labels).
+	// 1. Inspect container info (name, original image, ports, restart policy, labels).
 	note("[step:snapshot] Inspecting container %s...", containerID)
 	containerName = containerID
 
@@ -52,6 +52,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 		var inspectList []struct {
 			Name   string `json:"Name"`
 			Config struct {
+				Image  string            `json:"Image"`
 				Labels map[string]string `json:"Labels"`
 			} `json:"Config"`
 			HostConfig struct {
@@ -67,6 +68,9 @@ func (manager *Manager) MigrateContainerTransportOnly(
 		if unmarshalErr := json.Unmarshal([]byte(inspectJSON), &inspectList); unmarshalErr == nil && len(inspectList) > 0 {
 			info := inspectList[0]
 			containerName = strings.TrimPrefix(strings.TrimSpace(info.Name), "/")
+			if img := strings.TrimSpace(info.Config.Image); img != "" && !strings.HasPrefix(img, "sha256:") {
+				originalImage = img
+			}
 
 			for containerPort, bindings := range info.HostConfig.PortBindings {
 				for _, b := range bindings {
@@ -91,7 +95,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 	} else {
 		name, nameErr := output(ctx, "inspect", "--format={{.Name}}", containerID)
 		if nameErr != nil {
-			return "", "", nil, fmt.Errorf("failed to inspect container name: %w", nameErr)
+			return "", "", "", nil, fmt.Errorf("failed to inspect container name: %w", nameErr)
 		}
 		containerName = strings.TrimPrefix(strings.TrimSpace(name), "/")
 	}
@@ -100,7 +104,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 	tempImageTag = fmt.Sprintf("tug-migrated-%s:%d", containerID, time.Now().Unix())
 	note("[step:snapshot] Committing container %s to snapshot image %s...", containerName, tempImageTag)
 	if out, commitErr := combined(ctx, "commit", containerID, tempImageTag); commitErr != nil {
-		return "", "", nil, fmt.Errorf("failed to commit container image: %w\n%s", commitErr, strings.TrimSpace(out))
+		return "", "", "", nil, fmt.Errorf("failed to commit container image: %w\n%s", commitErr, strings.TrimSpace(out))
 	}
 	defer func() {
 		_, _ = combined(context.Background(), "rmi", tempImageTag)
@@ -119,7 +123,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 	// 3. Write ephemeral private key to temp file.
 	keyPath := fmt.Sprintf("/tmp/tug_mig_key_%s", containerID)
 	if writeErr := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); writeErr != nil {
-		return "", "", nil, fmt.Errorf("failed to write ephemeral private key: %w", writeErr)
+		return "", "", "", nil, fmt.Errorf("failed to write ephemeral private key: %w", writeErr)
 	}
 	defer os.Remove(keyPath)
 
@@ -147,7 +151,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 
 	pipeReader, pipeWriter, pipeErr := os.Pipe()
 	if pipeErr != nil {
-		return "", "", nil, fmt.Errorf("failed to create transfer pipe: %w", pipeErr)
+		return "", "", "", nil, fmt.Errorf("failed to create transfer pipe: %w", pipeErr)
 	}
 
 	pw := &progressWriter{
@@ -162,12 +166,12 @@ func (manager *Manager) MigrateContainerTransportOnly(
 	if startErr := cmdSave.Start(); startErr != nil {
 		pipeReader.Close()
 		pipeWriter.Close()
-		return "", "", nil, fmt.Errorf("failed to start docker save: %w", startErr)
+		return "", "", "", nil, fmt.Errorf("failed to start docker save: %w", startErr)
 	}
 	if startErr := cmdSSH.Start(); startErr != nil {
 		pipeReader.Close()
 		pipeWriter.Close()
-		return "", "", nil, fmt.Errorf("failed to start ssh transfer: %w", startErr)
+		return "", "", "", nil, fmt.Errorf("failed to start ssh transfer: %w", startErr)
 	}
 
 	saveDone := make(chan error, 1)
@@ -186,12 +190,12 @@ func (manager *Manager) MigrateContainerTransportOnly(
 		if detail == "" {
 			detail = fmt.Sprintf("could not stream to %s@%s:%d over SSH", sshUser, targetIP, targetSSHPort)
 		}
-		return "", "", nil, fmt.Errorf("ssh image transfer failed: %w (%s)", sshErr, detail)
+		return "", "", "", nil, fmt.Errorf("ssh image transfer failed: %w (%s)", sshErr, detail)
 	}
 	if saveWaitErr != nil {
-		return "", "", nil, fmt.Errorf("docker save failed: %w (%s)", saveWaitErr, strings.TrimSpace(saveErr.String()))
+		return "", "", "", nil, fmt.Errorf("docker save failed: %w (%s)", saveWaitErr, strings.TrimSpace(saveErr.String()))
 	}
 
 	note("[step:transfer] Image transfer completed (100%%).")
-	return containerName, tempImageTag, runArgs, nil
+	return containerName, tempImageTag, originalImage, runArgs, nil
 }

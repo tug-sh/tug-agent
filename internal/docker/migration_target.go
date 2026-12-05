@@ -163,6 +163,7 @@ func FinalizeTargetReceiver(
 	migrationID string,
 	containerName string,
 	imageTag string,
+	originalImage string,
 	runArgs []string,
 	report func(string),
 ) error {
@@ -208,14 +209,27 @@ func FinalizeTargetReceiver(
 		}
 	}
 
-	// 2. Start container on target VPS using agent's own Docker privileges.
+	// 2. Retag loaded snapshot back to its original image name when available so
+	// the migrated container keeps its clean image name instead of a temporary
+	// tug-migrated-* tag, then start it using the agent's own Docker privileges.
+	runImage := imageTag
+	cleanOriginal := strings.TrimSpace(originalImage)
+	if cleanOriginal != "" && cleanOriginal != imageTag && !strings.HasPrefix(cleanOriginal, "sha256:") && !strings.HasPrefix(cleanOriginal, "tug-migrated-") {
+		if _, tagErr := combined(ctx, "tag", imageTag, cleanOriginal); tagErr == nil {
+			runImage = cleanOriginal
+			defer func() {
+				_, _ = combined(context.Background(), "rmi", imageTag)
+			}()
+		}
+	}
+
 	note("[step:start_target] Starting container %s on target VPS...", containerName)
 	_, _ = combined(ctx, "rm", "-f", containerName)
 
 	args := make([]string, 0, len(runArgs)+5)
 	args = append(args, "run", "-d", "--name", containerName)
 	args = append(args, runArgs...)
-	args = append(args, imageTag)
+	args = append(args, runImage)
 
 	cidOut, err := combined(ctx, args...)
 	if err != nil {

@@ -364,7 +364,7 @@ func (runtime *Runtime) handleMigrateContainerSource(request commandRequest) ([]
 	}
 
 	if request.command.TransportOnly {
-		containerName, imageTag, runArgs, transportErr := runtime.dockerManager.MigrateContainerTransportOnly(
+		containerName, imageTag, originalImage, runArgs, transportErr := runtime.dockerManager.MigrateContainerTransportOnly(
 			migCtx,
 			containerID,
 			request.command.TargetIP,
@@ -379,6 +379,7 @@ func (runtime *Runtime) handleMigrateContainerSource(request commandRequest) ([]
 		request.setPayload(protocol.MigrationSourceExported{
 			ContainerName: containerName,
 			ImageTag:      imageTag,
+			OriginalImage: originalImage,
 			RunArgs:       runArgs,
 		})
 		return logs, nil
@@ -422,6 +423,7 @@ func (runtime *Runtime) handleReceiveMigration(request commandRequest) ([]string
 		request.command.MigrationID,
 		request.command.ContainerName,
 		request.command.MigrationImageTag,
+		request.command.MigrationOriginalImage,
 		request.command.MigrationRunArgs,
 		report,
 	); err != nil {
