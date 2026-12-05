@@ -207,7 +207,10 @@ func CheckMigrationConnectivity(ctx context.Context, targetIP string, targetSSHP
 
 	const okMarker = "TUG_MIG_OK"
 	const noDockerMarker = "TUG_MIG_NODOCKER"
-	remote := "if command -v docker >/dev/null 2>&1; then echo " + okMarker + "; else echo " + noDockerMarker + "; fi"
+	const noPermMarker = "TUG_MIG_NOPERM"
+	remote := "if ! command -v docker >/dev/null 2>&1; then echo " + noDockerMarker + "; " +
+		"elif docker info >/dev/null 2>&1 || sudo -n docker info >/dev/null 2>&1; then echo " + okMarker + "; " +
+		"else echo " + noPermMarker + "; fi"
 
 	args := []string{
 		"-p", strconv.Itoa(targetSSHPort),
@@ -229,10 +232,13 @@ func CheckMigrationConnectivity(ctx context.Context, targetIP string, targetSSHP
 	combined := strings.TrimSpace(out.String())
 
 	if runErr == nil && strings.Contains(combined, okMarker) {
-		return []string{fmt.Sprintf("SSH login to %s@%s:%d works and docker is available on the target.", sshUser, targetIP, targetSSHPort)}, nil
+		return []string{fmt.Sprintf("SSH login to %s@%s:%d works and docker is accessible on the target.", sshUser, targetIP, targetSSHPort)}, nil
 	}
 	if strings.Contains(combined, noDockerMarker) {
 		return nil, fmt.Errorf("SSH login as %s works, but docker is not installed or not in PATH on the target. See %s", sshUser, migrationDocsURL)
+	}
+	if strings.Contains(combined, noPermMarker) {
+		return nil, fmt.Errorf("SSH login as %s works, but user %q cannot access Docker (/var/run/docker.sock permission denied). On the target VPS, run: sudo usermod -aG docker %s", sshUser, sshUser, sshUser)
 	}
 
 	lower := strings.ToLower(combined)
@@ -460,21 +466,32 @@ func (manager *Manager) MigrateContainerToTarget(
 	}
 
 	remoteRunCmd := fmt.Sprintf(
-		`docker load && `+
-			`echo "STEP:start_target" && `+
-			`(docker rm -f %s 2>/dev/null || true) && `+
-			`CID=$(docker run -d --name %s%s %s) && `+
-			`echo "RESTORED_CID:$CID" && `+
-			`echo "STEP:verify_health" && `+
-			`sleep 2 && `+
-			`STATUS=$(docker inspect --format='{{.State.Status}}' "$CID" 2>/dev/null || echo "unknown") && `+
-			`HEALTH=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2>/dev/null || echo "none") && `+
-			`TRIES=0; while [ "$HEALTH" = "starting" ] && [ "$TRIES" -lt 5 ]; do sleep 2; TRIES=$((TRIES+1)); HEALTH=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2>/dev/null || echo "none"); STATUS=$(docker inspect --format='{{.State.Status}}' "$CID" 2>/dev/null || echo "unknown"); done && `+
-			`echo "RESTORED_STATUS:$STATUS" && `+
-			`echo "RESTORED_HEALTH:$HEALTH" && `+
+		`set -e; `+
+			`DOCKER="docker"; `+
+			`if ! docker info </dev/null >/dev/null 2>&1; then `+
+			`if sudo -n docker info </dev/null >/dev/null 2>&1; then DOCKER="sudo -n docker"; `+
+			`else echo "ERROR: user $(whoami) cannot access Docker (/var/run/docker.sock permission denied). Run on target: sudo usermod -aG docker $(whoami)"; exit 1; fi; `+
+			`fi; `+
+			`$DOCKER load; `+
+			`echo "STEP:start_target"; `+
+			`$DOCKER rm -f %s >/dev/null 2>&1 || true; `+
+			`CID=$($DOCKER run -d --name %s%s %s); `+
+			`echo "RESTORED_CID:$CID"; `+
+			`echo "STEP:verify_health"; `+
+			`sleep 2; `+
+			`STATUS=$($DOCKER inspect --format='{{.State.Status}}' "$CID" 2>/dev/null || echo "unknown"); `+
+			`HEALTH=$($DOCKER inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2>/dev/null || echo "none"); `+
+			`TRIES=0; `+
+			`while [ "$HEALTH" = "starting" ] && [ "$TRIES" -lt 5 ]; do `+
+			`sleep 2; TRIES=$((TRIES+1)); `+
+			`HEALTH=$($DOCKER inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2>/dev/null || echo "none"); `+
+			`STATUS=$($DOCKER inspect --format='{{.State.Status}}' "$CID" 2>/dev/null || echo "unknown"); `+
+			`done; `+
+			`echo "RESTORED_STATUS:$STATUS"; `+
+			`echo "RESTORED_HEALTH:$HEALTH"; `+
 			`if [ "$STATUS" != "running" ] || [ "$HEALTH" = "unhealthy" ]; then `+
 			`echo "CONTAINER_ERROR: container failed health verification (status: $STATUS, health: $HEALTH)"; `+
-			`docker logs --tail 25 "$CID" 2>&1; `+
+			`$DOCKER logs --tail 25 "$CID" 2>&1 || true; `+
 			`exit 1; `+
 			`fi`,
 		containerName, containerName, runFlagsStr, tempImageTag,
