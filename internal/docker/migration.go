@@ -46,14 +46,16 @@ func sshNoise(output string) string {
 func migrationTargetUser(preferredUser string) (username string, sshDir string, uid int, gid int) {
 	preferredUser = strings.TrimSpace(preferredUser)
 	if preferredUser != "" {
+		if err := validateSSHUser(preferredUser); err != nil {
+			return "", "", -1, -1
+		}
 		if u, err := user.Lookup(preferredUser); err == nil {
 			var uID, gID int
 			_, _ = fmt.Sscanf(u.Uid, "%d", &uID)
 			_, _ = fmt.Sscanf(u.Gid, "%d", &gID)
 			return u.Username, filepath.Join(u.HomeDir, ".ssh"), uID, gID
 		}
-		// Fallback for specified user if lookup fails
-		return preferredUser, filepath.Join("/home", preferredUser, ".ssh"), -1, -1
+		return "", "", -1, -1
 	}
 
 	if u, err := user.Current(); err == nil && u.Username != "root" {
@@ -245,11 +247,18 @@ func CheckMigrationConnectivity(ctx context.Context, targetIP string, targetSSHP
 		return nil, err
 	}
 
-	keyPath := filepath.Join(os.TempDir(), fmt.Sprintf("tug_mig_probe_%d", time.Now().UnixNano()))
-	if err := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); err != nil {
+	if err := validateSSHUser(sshUser); err != nil {
+		return nil, err
+	}
+	if err := validateSSHHost(targetIP); err != nil {
+		return nil, err
+	}
+
+	keyPath, cleanupKey, err := writePrivateTempKey(ephemeralPrivateKey)
+	if err != nil {
 		return nil, fmt.Errorf("failed to write probe key: %w", err)
 	}
-	defer os.Remove(keyPath)
+	defer cleanupKey()
 
 	const okMarker = "TUG_MIG_OK"
 	const noDockerMarker = "TUG_MIG_NODOCKER"
@@ -266,6 +275,7 @@ func CheckMigrationConnectivity(ctx context.Context, targetIP string, targetSSHP
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "ConnectTimeout=8",
+		"--",
 		fmt.Sprintf("%s@%s", sshUser, targetIP),
 		remote,
 	}
@@ -326,11 +336,18 @@ func CheckMigrationTransportConnectivity(ctx context.Context, targetIP string, t
 		return nil, err
 	}
 
-	keyPath := filepath.Join(os.TempDir(), fmt.Sprintf("tug_mig_probe_%d", time.Now().UnixNano()))
-	if err := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); err != nil {
+	if err := validateSSHUser(sshUser); err != nil {
+		return nil, err
+	}
+	if err := validateSSHHost(targetIP); err != nil {
+		return nil, err
+	}
+
+	keyPath, cleanupKey, err := writePrivateTempKey(ephemeralPrivateKey)
+	if err != nil {
 		return nil, fmt.Errorf("failed to write probe key: %w", err)
 	}
-	defer os.Remove(keyPath)
+	defer cleanupKey()
 
 	const okMarker = "TUG_MIG_OK"
 	args := []string{
@@ -341,6 +358,7 @@ func CheckMigrationTransportConnectivity(ctx context.Context, targetIP string, t
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "ConnectTimeout=8",
+		"--",
 		fmt.Sprintf("%s@%s", sshUser, targetIP),
 		"probe",
 	}
@@ -375,12 +393,15 @@ func CheckMigrationTransportConnectivity(ctx context.Context, targetIP string, t
 // authorized_keys on the target VPS and returns the username the source must log
 // in as.
 func PrepareMigrationTargetKey(ctx context.Context, ephemeralPublicKey string, preferredUser string) (string, error) {
-	ephemeralPublicKey = strings.TrimSpace(ephemeralPublicKey)
-	if ephemeralPublicKey == "" {
-		return "", fmt.Errorf("ephemeral_key is required")
+	cleanKey, err := sanitizeSSHPublicKey(ephemeralPublicKey)
+	if err != nil {
+		return "", err
 	}
 
 	username, sshDir, uid, gid := migrationTargetUser(preferredUser)
+	if username == "" || sshDir == "" {
+		return "", fmt.Errorf("target ssh user %q does not exist", preferredUser)
+	}
 	if err := os.MkdirAll(sshDir, 0700); err != nil {
 		return "", fmt.Errorf("failed to create .ssh directory: %w", err)
 	}
@@ -394,7 +415,7 @@ func PrepareMigrationTargetKey(ctx context.Context, ephemeralPublicKey string, p
 	// Skip if the key is already present so repeated migrations do not pile up
 	// duplicate lines in the user's authorized_keys.
 	if existing, err := os.ReadFile(authKeysPath); err == nil {
-		if strings.Contains(string(existing), ephemeralPublicKey) {
+		if strings.Contains(string(existing), cleanKey) {
 			return username, nil
 		}
 	}
@@ -405,7 +426,7 @@ func PrepareMigrationTargetKey(ctx context.Context, ephemeralPublicKey string, p
 	}
 	defer f.Close()
 
-	if _, err := f.WriteString("\n" + ephemeralPublicKey + "\n"); err != nil {
+	if _, err := f.WriteString("\n" + cleanKey + "\n"); err != nil {
 		return "", fmt.Errorf("failed to write key to authorized_keys: %w", err)
 	}
 
@@ -514,21 +535,26 @@ func (manager *Manager) MigrateContainerToTarget(
 			for containerPort, bindings := range info.HostConfig.PortBindings {
 				for _, b := range bindings {
 					if b.HostPort != "" {
+						spec := fmt.Sprintf("%s:%s", b.HostPort, containerPort)
 						if b.HostIP != "" && b.HostIP != "0.0.0.0" {
-							runFlags = append(runFlags, fmt.Sprintf("-p %s:%s:%s", b.HostIP, b.HostPort, containerPort))
-						} else {
-							runFlags = append(runFlags, fmt.Sprintf("-p %s:%s", b.HostPort, containerPort))
+							spec = fmt.Sprintf("%s:%s:%s", b.HostIP, b.HostPort, containerPort)
+						}
+						if validPortSpecRe.MatchString(spec) {
+							runFlags = append(runFlags, "-p "+posixSingleQuote(spec))
 						}
 					}
 				}
 			}
 
-			if r := info.HostConfig.RestartPolicy.Name; r != "" && r != "no" {
-				runFlags = append(runFlags, fmt.Sprintf("--restart %s", r))
+			if r := info.HostConfig.RestartPolicy.Name; r != "" && r != "no" && (allowedRestarts[r] || strings.HasPrefix(r, "on-failure:")) {
+				runFlags = append(runFlags, "--restart "+posixSingleQuote(r))
 			}
 
 			for k, v := range info.Config.Labels {
-				runFlags = append(runFlags, fmt.Sprintf("--label %s=%q", k, v))
+				if strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+					continue
+				}
+				runFlags = append(runFlags, "--label "+posixSingleQuote(k+"="+v))
 			}
 		}
 	} else {
@@ -564,16 +590,23 @@ func (manager *Manager) MigrateContainerToTarget(
 		note("[step:transfer] Streaming image to %s:%d...", targetIP, targetSSHPort)
 	}
 
-	// 3. Write ephemeral private key to temp file
-	keyPath := fmt.Sprintf("/tmp/tug_mig_key_%s", containerID)
-	if err := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); err != nil {
+	if err := validateSSHUser(sshUser); err != nil {
+		return err
+	}
+	if err := validateSSHHost(targetIP); err != nil {
+		return err
+	}
+
+	// 3. Write ephemeral private key to private temp file
+	keyPath, cleanupKeyFn, err := writePrivateTempKey(ephemeralPrivateKey)
+	if err != nil {
 		return fmt.Errorf("failed to write ephemeral private key: %w", err)
 	}
 	cleanedKey := false
 	cleanupKey := func() {
 		if !cleanedKey {
 			cleanedKey = true
-			_ = os.Remove(keyPath)
+			cleanupKeyFn()
 		}
 	}
 	defer cleanupKey()
@@ -613,7 +646,7 @@ func (manager *Manager) MigrateContainerToTarget(
 			`$DOCKER logs --tail 25 "$CID" 2>&1 || true; `+
 			`exit 1; `+
 			`fi`,
-		containerName, containerName, runFlagsStr, tempImageTag,
+		posixSingleQuote(containerName), posixSingleQuote(containerName), runFlagsStr, posixSingleQuote(tempImageTag),
 	)
 
 	sshArgs := []string{
@@ -622,6 +655,7 @@ func (manager *Manager) MigrateContainerToTarget(
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "ConnectTimeout=15",
+		"--",
 		fmt.Sprintf("%s@%s", sshUser, targetIP),
 		remoteRunCmd,
 	}

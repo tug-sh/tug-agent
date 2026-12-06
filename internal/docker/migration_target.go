@@ -56,10 +56,11 @@ func PrepareTargetReceiver(ctx context.Context, migrationID, ephemeralPublicKey,
 	if cleanID == "" {
 		return "", "", fmt.Errorf("valid migration_id is required")
 	}
-	ephemeralPublicKey = strings.TrimSpace(ephemeralPublicKey)
-	if ephemeralPublicKey == "" {
-		return "", "", fmt.Errorf("ephemeral_key is required")
+	cleanKey, keyErr := sanitizeSSHPublicKey(ephemeralPublicKey)
+	if keyErr != nil {
+		return "", "", keyErr
 	}
+	ephemeralPublicKey = cleanKey
 
 	// Verify the target agent itself can access Docker before opening the tunnel.
 	if out, err := combined(ctx, "info", "--format", "{{.ServerVersion}}"); err != nil {
@@ -70,12 +71,18 @@ func PrepareTargetReceiver(ctx context.Context, migrationID, ephemeralPublicKey,
 	CleanupTargetReceiver(cleanID)
 
 	username, sshDir, uid, gid := migrationTargetUser(preferredUser)
+	if username == "" || sshDir == "" {
+		return "", "", fmt.Errorf("target ssh user %q does not exist", preferredUser)
+	}
 
 	// Create private directory and FIFO for streaming the image tar directly into docker load.
-	dir := filepath.Join(os.TempDir(), "tug-mig-"+cleanID)
-	_ = os.RemoveAll(dir)
-	if err := os.MkdirAll(dir, 0750); err != nil {
-		return "", "", fmt.Errorf("failed to create migration staging dir: %w", err)
+	baseDir, baseErr := migrationRuntimeBaseDir()
+	if baseErr != nil {
+		return "", "", fmt.Errorf("failed to create migration runtime dir: %w", baseErr)
+	}
+	dir, dirErr := os.MkdirTemp(baseDir, "tug-mig-"+cleanID+"-*")
+	if dirErr != nil {
+		return "", "", fmt.Errorf("failed to create migration staging dir: %w", dirErr)
 	}
 	_ = os.Chmod(dir, 0750)
 
@@ -223,12 +230,20 @@ func FinalizeTargetReceiver(
 		}
 	}
 
+	if !validContainerRe.MatchString(containerName) {
+		return fmt.Errorf("invalid target container name %q", containerName)
+	}
+	safeRunArgs, argErr := validateMigrationRunArgs(runArgs)
+	if argErr != nil {
+		return fmt.Errorf("unsafe migration run arguments: %w", argErr)
+	}
+
 	note("[step:start_target] Starting container %s on target VPS...", containerName)
 	_, _ = combined(ctx, "rm", "-f", containerName)
 
-	args := make([]string, 0, len(runArgs)+5)
+	args := make([]string, 0, len(safeRunArgs)+5)
 	args = append(args, "run", "-d", "--name", containerName)
-	args = append(args, runArgs...)
+	args = append(args, safeRunArgs...)
 	args = append(args, runImage)
 
 	cidOut, err := combined(ctx, args...)

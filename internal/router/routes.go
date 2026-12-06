@@ -6,11 +6,32 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"tug.sh/services/agent/internal/logging"
 	"tug.sh/services/agent/internal/sandbox"
 )
+
+var (
+	validRouteDomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	validRouteTargetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+)
+
+func validateRoute(r Route) error {
+	domain := strings.ToLower(strings.TrimSpace(r.Domain))
+	target := strings.TrimSpace(r.Target)
+	if !validRouteDomainRe.MatchString(domain) || len(domain) > 253 {
+		return fmt.Errorf("invalid route domain %q", r.Domain)
+	}
+	if !validRouteTargetRe.MatchString(target) {
+		return fmt.Errorf("invalid route target %q", r.Target)
+	}
+	if r.Port < 1 || r.Port > 65535 {
+		return fmt.Errorf("invalid route port %d", r.Port)
+	}
+	return nil
+}
 
 type Route struct {
 	Domain            string `json:"domain"`
@@ -33,6 +54,9 @@ func (router *Router) ConfigureRoute(ctx context.Context, request RouteRequest) 
 		Target:            strings.TrimSpace(request.TargetContainerName),
 		Port:              request.TargetPort,
 		TargetContainerID: strings.TrimSpace(request.TargetContainerID),
+	}
+	if err := validateRoute(desired); err != nil {
+		return nil, err
 	}
 	transcript := logging.NewTranscript(
 		"Configuring TugRouter route...",
@@ -198,6 +222,9 @@ func (router *Router) renderConfig(routes []Route) string {
 		return builder.String()
 	}
 	for _, route := range routes {
+		if err := validateRoute(route); err != nil {
+			continue
+		}
 		builder.WriteString(strings.TrimSpace(route.Domain))
 		builder.WriteString(" {\n")
 		builder.WriteString("\treverse_proxy ")
@@ -213,11 +240,17 @@ func (router *Router) routesPath() string {
 }
 
 func (router *Router) stagedConfigPath(containerName string) string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("%s-Caddyfile", containerName))
+	dir := filepath.Join(sandbox.DataDir(), stateDirName)
+	_ = os.MkdirAll(dir, 0o700)
+	safeName := filepath.Base(strings.TrimSpace(containerName))
+	if safeName == "" || safeName == "." || safeName == "/" {
+		safeName = "tug-router"
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-Caddyfile", safeName))
 }
 
-// loadRoutes reads the persisted routes, migrating the legacy per-container file
-// from /tmp on first use.
+// loadRoutes reads the persisted routes, safely adopting a legacy per-container
+// file from /tmp only if it is a regular non-world-writable file with valid routes.
 func (router *Router) loadRoutes(containerName string) ([]Route, error) {
 	raw, err := os.ReadFile(router.routesPath())
 	if err == nil {
@@ -227,20 +260,37 @@ func (router *Router) loadRoutes(containerName string) ([]Route, error) {
 		return nil, err
 	}
 
-	legacyPath := filepath.Join(os.TempDir(), fmt.Sprintf("%s-routes.json", containerName))
-	legacyRaw, legacyErr := os.ReadFile(legacyPath)
-	if legacyErr != nil {
-		if os.IsNotExist(legacyErr) {
+	safeName := filepath.Base(strings.TrimSpace(containerName))
+	if safeName == "" || safeName == "." || safeName == "/" {
+		return []Route{}, nil
+	}
+	legacyPath := filepath.Join(os.TempDir(), fmt.Sprintf("%s-routes.json", safeName))
+	info, statErr := os.Lstat(legacyPath)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
 			return []Route{}, nil
 		}
+		return nil, statErr
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return []Route{}, nil
+	}
+	legacyRaw, legacyErr := os.ReadFile(legacyPath)
+	if legacyErr != nil {
 		return nil, legacyErr
 	}
 	legacyRoutes, decodeErr := decodeRoutes(legacyRaw)
 	if decodeErr != nil {
 		return nil, decodeErr
 	}
-	_ = router.persistRoutes(legacyRoutes)
-	return legacyRoutes, nil
+	valid := make([]Route, 0, len(legacyRoutes))
+	for _, r := range legacyRoutes {
+		if validateRoute(r) == nil {
+			valid = append(valid, r)
+		}
+	}
+	_ = router.persistRoutes(valid)
+	return valid, nil
 }
 
 func decodeRoutes(raw []byte) ([]Route, error) {

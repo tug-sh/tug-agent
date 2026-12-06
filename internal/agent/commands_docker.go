@@ -75,8 +75,12 @@ func (runtime *Runtime) handleContainerAction(request commandRequest) ([]string,
 			_ = os.RemoveAll(sbPath)
 		}
 		if workingDir != "" {
-			if sbRoot, pathErr := sandbox.ResolvePath("."); pathErr == nil && strings.HasPrefix(workingDir, sbRoot) {
-				_ = os.RemoveAll(workingDir)
+			if projectsRoot, pathErr := sandbox.ResolvePath("projects"); pathErr == nil {
+				if resolvedWorkDir, err := filepath.EvalSymlinks(workingDir); err == nil {
+					if rel, relErr := filepath.Rel(projectsRoot, resolvedWorkDir); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+						_ = os.RemoveAll(resolvedWorkDir)
+					}
+				}
 			}
 		}
 	}

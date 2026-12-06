@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -72,13 +74,26 @@ func (runtime *Runtime) dialAPI(ctx context.Context) (*websocket.Conn, error) {
 	if strings.TrimSpace(runtime.config.AgentToken) == "" {
 		return nil, errors.New("agent token is missing; run `tug init`")
 	}
-	url := fmt.Sprintf("%s?server_id=%s", runtime.config.APIWebSocketURL, runtime.config.ServerID)
-	runtime.log.Debug("dial websocket: %s", url)
+	parsedWS, err := url.Parse(strings.TrimSpace(runtime.config.APIWebSocketURL))
+	if err != nil || parsedWS.Host == "" {
+		return nil, errors.New("invalid API websocket URL")
+	}
+	host := strings.ToLower(parsedWS.Hostname())
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		isLoopback = true
+	}
+	if parsedWS.Scheme != "wss" && !(parsedWS.Scheme == "ws" && isLoopback) {
+		return nil, fmt.Errorf("refusing insecure websocket URL scheme %q for non-loopback host", parsedWS.Scheme)
+	}
+	dialURL := fmt.Sprintf("%s?server_id=%s", runtime.config.APIWebSocketURL, url.QueryEscape(runtime.config.ServerID))
+	runtime.log.Debug("dial websocket: %s", dialURL)
 
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+runtime.config.AgentToken)
-	conn, response, err := websocket.DefaultDialer.DialContext(ctx, url, headers)
+	conn, response, err := websocket.DefaultDialer.DialContext(ctx, dialURL, headers)
 	if err == nil {
+		conn.SetReadLimit(8 << 20)
 		runtime.log.Debug("websocket connected")
 		return conn, nil
 	}

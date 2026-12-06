@@ -120,12 +120,19 @@ func (manager *Manager) MigrateContainerTransportOnly(
 		note("[step:transfer] Streaming image to %s:%d...", targetIP, targetSSHPort)
 	}
 
-	// 3. Write ephemeral private key to temp file.
-	keyPath := fmt.Sprintf("/tmp/tug_mig_key_%s", containerID)
-	if writeErr := os.WriteFile(keyPath, []byte(ephemeralPrivateKey+"\n"), 0600); writeErr != nil {
+	if err := validateSSHUser(sshUser); err != nil {
+		return "", "", "", nil, err
+	}
+	if err := validateSSHHost(targetIP); err != nil {
+		return "", "", "", nil, err
+	}
+
+	// 3. Write ephemeral private key to private temp file.
+	keyPath, cleanupKey, writeErr := writePrivateTempKey(ephemeralPrivateKey)
+	if writeErr != nil {
 		return "", "", "", nil, fmt.Errorf("failed to write ephemeral private key: %w", writeErr)
 	}
-	defer os.Remove(keyPath)
+	defer cleanupKey()
 
 	// 4. Stream `docker save` directly into target agent's FIFO via restricted SSH "stream".
 	sshArgs := []string{
@@ -136,6 +143,7 @@ func (manager *Manager) MigrateContainerTransportOnly(
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "ConnectTimeout=15",
+		"--",
 		fmt.Sprintf("%s@%s", sshUser, targetIP),
 		"stream",
 	}

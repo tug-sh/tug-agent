@@ -4,14 +4,59 @@ package lifecycle
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
+
+const maxUpdateBinaryBytes = 100 << 20 // 100 MiB
+
+func validateUpdateURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid update URL")
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("update URL must not contain credentials")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		isLoopback = true
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback) {
+		return fmt.Errorf("update URL must use https")
+	}
+	if isLoopback {
+		return nil
+	}
+	// Allow official tug.sh / GitHub release hosts, plus the configured API host if custom.
+	allowedExact := map[string]bool{
+		"api.tug.sh":                         true,
+		"tug.sh":                             true,
+		"github.com":                         true,
+		"objects.githubusercontent.com":      true,
+		"release-assets.githubusercontent.com": true,
+	}
+	if apiWS := strings.TrimSpace(os.Getenv("TUG_API_WS_URL")); apiWS != "" {
+		if parsedAPI, err := url.Parse(apiWS); err == nil && parsedAPI.Hostname() != "" {
+			allowedExact[strings.ToLower(parsedAPI.Hostname())] = true
+		}
+	}
+	if allowedExact[host] {
+		return nil
+	}
+	return fmt.Errorf("untrusted update host %q", host)
+}
 
 type Updater struct{}
 
@@ -64,6 +109,10 @@ func (updater *Updater) SafeUpdate(ctx context.Context, binaryURL string) error 
 // mismatch. This is what turns "the release host is still serving the old build"
 // from a silent no-op that restarts into the same version into a clear failure.
 func (updater *Updater) SafeUpdateWithProgress(ctx context.Context, binaryURL string, expectedVersion string, onProgress ProgressFunc) error {
+	if err := validateUpdateURL(binaryURL); err != nil {
+		return fmt.Errorf("refusing untrusted update URL: %w", err)
+	}
+
 	downloadCtx, cancelDownload := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancelDownload()
 
@@ -71,7 +120,15 @@ func (updater *Updater) SafeUpdateWithProgress(ctx context.Context, binaryURL st
 	if err != nil {
 		return fmt.Errorf("failed to create update request: %w", err)
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateUpdateURL(req.URL.String())
+		},
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("failed to download update binary: %w", err)
@@ -84,6 +141,9 @@ func (updater *Updater) SafeUpdateWithProgress(ctx context.Context, binaryURL st
 
 	totalBytes := uint64(0)
 	if response.ContentLength > 0 {
+		if response.ContentLength > maxUpdateBinaryBytes {
+			return fmt.Errorf("update binary exceeds maximum size (%d bytes)", maxUpdateBinaryBytes)
+		}
 		totalBytes = uint64(response.ContentLength)
 	}
 
@@ -93,35 +153,50 @@ func (updater *Updater) SafeUpdateWithProgress(ctx context.Context, binaryURL st
 	} else {
 		currentBinary = "/usr/local/bin/tug-agent"
 	}
-	nextBinary := currentBinary + ".next"
 
-	var reader io.Reader = response.Body
+	limitedBody := io.LimitReader(response.Body, maxUpdateBinaryBytes+1)
+	hasher := sha256.New()
+	var reader io.Reader = io.TeeReader(limitedBody, hasher)
 	if onProgress != nil {
 		reader = &progressReader{
-			reader:     response.Body,
+			reader:     reader,
 			total:      totalBytes,
 			onProgress: onProgress,
 		}
 	}
 
-	file, err := os.OpenFile(nextBinary, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	file, err := os.CreateTemp(filepath.Dir(currentBinary), ".tug-agent.next-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temporary binary: %w", err)
 	}
+	nextBinary := file.Name()
 
 	written, copyErr := io.Copy(file, reader)
+	syncErr := file.Sync()
 	closeErr := file.Close()
 	if copyErr != nil {
 		_ = os.Remove(nextBinary)
 		return fmt.Errorf("failed to read binary payload: %w", copyErr)
 	}
-	if closeErr != nil {
+	if syncErr != nil || closeErr != nil {
 		_ = os.Remove(nextBinary)
-		return fmt.Errorf("failed to save temporary binary: %w", closeErr)
+		return fmt.Errorf("failed to save temporary binary")
 	}
-	if written < 1000 {
+	if written < 1000 || written > maxUpdateBinaryBytes {
 		_ = os.Remove(nextBinary)
 		return fmt.Errorf("invalid binary size (%d bytes)", written)
+	}
+
+	if expectedSHA := strings.ToLower(strings.TrimSpace(os.Getenv("TUG_UPDATE_SHA256"))); expectedSHA != "" {
+		actualSHA := hex.EncodeToString(hasher.Sum(nil))
+		if actualSHA != expectedSHA {
+			_ = os.Remove(nextBinary)
+			return fmt.Errorf("update binary sha256 mismatch (got %s)", actualSHA)
+		}
+	}
+	if err := os.Chmod(nextBinary, 0o755); err != nil {
+		_ = os.Remove(nextBinary)
+		return fmt.Errorf("failed to chmod temporary binary: %w", err)
 	}
 
 	if onProgress != nil && totalBytes > 0 {

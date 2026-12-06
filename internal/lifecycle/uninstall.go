@@ -12,7 +12,20 @@ func RunDetachedUninstall(cleanDocker bool) error {
 		mode = "clean"
 	}
 
-	scriptPath := "/tmp/tug-uninstall.sh"
+	privateDir := "/run/tug-agent"
+	if err := os.MkdirAll(privateDir, 0o700); err != nil {
+		privateDir = "/var/lib/tug"
+		if err2 := os.MkdirAll(privateDir, 0o700); err2 != nil {
+			return fmt.Errorf("cannot create private uninstall dir: %w", err2)
+		}
+	}
+	_ = os.Chmod(privateDir, 0o700)
+
+	tmpFile, err := os.CreateTemp(privateDir, "tug-uninstall-*.sh")
+	if err != nil {
+		return fmt.Errorf("cannot create uninstall script: %w", err)
+	}
+	scriptPath := tmpFile.Name()
 	script := fmt.Sprintf(`#!/usr/bin/env sh
 set -eu
 
@@ -30,7 +43,18 @@ rm -f /usr/local/bin/tug-agent /usr/local/bin/tug /usr/local/bin/tug-agent.next 
 rm -f "$0"
 `, mode)
 
-	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+	if _, err := tmpFile.WriteString(script); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(scriptPath)
+		return err
+	}
+	if err := tmpFile.Chmod(0o700); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(scriptPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(scriptPath)
 		return err
 	}
 

@@ -188,11 +188,11 @@ func hasToken(args []string, token string) bool {
 
 func loadAgentEnvFile() error {
 	defaultPath := "/etc/tug/agent.env"
-	candidates := make([]string, 0, 3)
+	candidates := make([]string, 0, 2)
 	if configuredPath := strings.TrimSpace(os.Getenv("TUG_AGENT_ENV_PATH")); configuredPath != "" {
 		candidates = append(candidates, configuredPath)
 	}
-	candidates = append(candidates, defaultPath, "./agent.env")
+	candidates = append(candidates, defaultPath)
 
 	path := ""
 	seen := make(map[string]struct{}, len(candidates))
@@ -242,7 +242,7 @@ func loadAgentEnvFile() error {
 
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
-		if key == "" {
+		if key == "" || (!strings.HasPrefix(key, "TUG_") && key != "ENV") {
 			continue
 		}
 		if os.Getenv(key) != "" {
@@ -308,10 +308,7 @@ func runStatus() error {
 
 	tokenPreview := "(not set)"
 	if strings.TrimSpace(cfg.AgentToken) != "" {
-		tokenPreview = cfg.AgentToken
-		if len(tokenPreview) > 12 {
-			tokenPreview = tokenPreview[:12] + "..."
-		}
+		tokenPreview = "(configured)"
 	}
 
 	fmt.Println("tug agent status")
@@ -531,15 +528,32 @@ func isProcessAlive(pid int) bool {
 	return err == nil
 }
 
+func isAgentProcess(pid int) bool {
+	if pid <= 1 || pid == os.Getpid() {
+		return false
+	}
+	exePath, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return false
+	}
+	base := filepath.Base(strings.TrimSuffix(exePath, " (deleted)"))
+	return base == "tug-agent" || base == "tug"
+}
+
 func acquireSingleInstanceLock() (func(), error) {
-	lockPath := os.Getenv("TUG_AGENT_LOCK_PATH")
-	if strings.TrimSpace(lockPath) == "" {
-		lockPath = filepath.Join(os.TempDir(), "tug-agent.lock")
+	lockPath := strings.TrimSpace(os.Getenv("TUG_AGENT_LOCK_PATH"))
+	if lockPath == "" {
+		if os.Geteuid() == 0 {
+			lockPath = "/run/tug-agent/tug-agent.lock"
+		} else {
+			lockPath = filepath.Join(sandbox.DataDir(), "tug-agent.lock")
+		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("cannot create lock directory: %w", err)
 	}
+	_ = os.Chmod(filepath.Dir(lockPath), 0o700)
 
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -587,7 +601,7 @@ func acquireSingleInstanceLock() (func(), error) {
 					}
 				}
 
-				if shouldKill && pid > 0 {
+				if shouldKill && pid > 0 && isAgentProcess(pid) {
 					_ = exec.Command("kill", "-9", pidStr).Run()
 					time.Sleep(300 * time.Millisecond)
 					continue // Try locking again

@@ -278,6 +278,28 @@ func fetchRepository(
 	return pullRepository(ctx, transcript, deployDir, branch)
 }
 
+func validateGitRepoURL(raw string) error {
+	u := strings.TrimSpace(raw)
+	if u == "" || strings.HasPrefix(u, "-") || strings.ContainsAny(u, "\r\n\x00") {
+		return fmt.Errorf("invalid repository URL")
+	}
+	if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "ssh://") || strings.HasPrefix(u, "git@") {
+		return nil
+	}
+	if strings.HasPrefix(u, "http://localhost") || strings.HasPrefix(u, "http://127.0.0.1") {
+		return nil
+	}
+	return fmt.Errorf("unsupported repository URL scheme (must be https://, ssh://, or git@)")
+}
+
+func validateGitBranch(branch string) error {
+	b := strings.TrimSpace(branch)
+	if b == "" || len(b) > 128 || strings.HasPrefix(b, "-") || strings.Contains(b, "..") || strings.ContainsAny(b, " \t\r\n\x00~^:?*[\\") {
+		return fmt.Errorf("invalid git branch name")
+	}
+	return nil
+}
+
 func cloneRepository(
 	ctx context.Context,
 	transcript *logging.Transcript,
@@ -285,12 +307,18 @@ func cloneRepository(
 	repoURL string,
 	branch string,
 ) error {
-	transcript.Addf("Cloning repo %s (branch %s) into %s...", repoURL, branch, deployDir)
+	if err := validateGitRepoURL(repoURL); err != nil {
+		return err
+	}
+	if err := validateGitBranch(branch); err != nil {
+		return err
+	}
+	transcript.Addf("Cloning repo (branch %s) into %s...", branch, deployDir)
 	// git clone needs to create the directory itself, so drop the empty one
 	// created while preparing the sandbox.
 	_ = os.RemoveAll(deployDir)
 
-	if err := shell.RunTracked(ctx, transcript, "git clone failed", "git", "clone", "-b", branch, repoURL, deployDir); err != nil {
+	if err := shell.RunTracked(ctx, transcript, "git clone failed", "git", "clone", "--branch", branch, "--", repoURL, deployDir); err != nil {
 		return err
 	}
 	transcript.Addf("git clone succeeded.")
@@ -300,9 +328,12 @@ func cloneRepository(
 // pullRepository refreshes an existing checkout with fetch plus a hard reset,
 // so local drift on the VPS never blocks a deployment.
 func pullRepository(ctx context.Context, transcript *logging.Transcript, deployDir string, branch string) error {
+	if err := validateGitBranch(branch); err != nil {
+		return err
+	}
 	transcript.Addf("Repository exists at %s. Pulling latest from branch %s...", deployDir, branch)
 
-	if err := shell.RunTracked(ctx, transcript, "git fetch failed", "git", "-C", deployDir, "fetch", "origin", branch); err != nil {
+	if err := shell.RunTracked(ctx, transcript, "git fetch failed", "git", "-C", deployDir, "fetch", "origin", "--", branch); err != nil {
 		return err
 	}
 	if err := shell.RunTracked(ctx, transcript, "git reset failed", "git", "-C", deployDir, "reset", "--hard", "origin/"+branch); err != nil {
@@ -320,15 +351,34 @@ func resolveComposeFile(
 	requestedFile string,
 	transcript *logging.Transcript,
 ) (string, string, error) {
-	requested := requestedFile
+	canonicalDeployDir := deployDir
+	if resolved, err := filepath.EvalSymlinks(deployDir); err == nil {
+		canonicalDeployDir = resolved
+	}
+	requested := strings.TrimSpace(requestedFile)
 	if requested == "" {
 		requested = defaultComposeFile
 	}
 	candidates := append([]string{requested}, alternativeComposeFiles...)
 	for _, candidate := range candidates {
-		candidatePath := filepath.Join(deployDir, candidate)
-		if _, err := os.Stat(candidatePath); err == nil {
-			return candidatePath, candidate, nil
+		if strings.ContainsAny(candidate, "\r\n\x00") || filepath.IsAbs(candidate) {
+			continue
+		}
+		candidatePath := filepath.Join(canonicalDeployDir, filepath.Clean(candidate))
+		rel, err := filepath.Rel(canonicalDeployDir, candidatePath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		resolvedCandidate, err := filepath.EvalSymlinks(candidatePath)
+		if err != nil {
+			continue
+		}
+		relResolved, err := filepath.Rel(canonicalDeployDir, resolvedCandidate)
+		if err != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) || filepath.IsAbs(relResolved) {
+			continue
+		}
+		if info, err := os.Stat(resolvedCandidate); err == nil && info.Mode().IsRegular() {
+			return filepath.Join(deployDir, filepath.Clean(candidate)), candidate, nil
 		}
 	}
 
