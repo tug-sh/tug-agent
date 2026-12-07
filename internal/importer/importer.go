@@ -27,8 +27,9 @@ func New(dockerManager *docker.Manager, routerManager *router.Router) *Manager {
 	}
 }
 
-// Scan identifies existing panels (Dokploy, Coolify, or Docker Compose), extracts
-// workloads, strips proxy labels, and produces an actionable migration plan.
+// Scan identifies existing panels (Dokploy, Coolify, CapRover, Dokku, Kamal,
+// or Docker Compose), extracts workloads, strips proxy labels, and produces an
+// actionable migration plan.
 func (m *Manager) Scan(ctx context.Context, sourcePreference string) (*protocol.ImportScanResult, error) {
 	pref := strings.ToLower(strings.TrimSpace(sourcePreference))
 
@@ -44,6 +45,21 @@ func (m *Manager) Scan(ctx context.Context, sourcePreference string) (*protocol.
 		if !panel.IsInstalled {
 			panel.Notes = "Coolify directory not found; falling back to Docker compose scanner."
 		}
+	case "caprover":
+		panel = checkCapRover(ctx)
+		if !panel.IsInstalled {
+			panel.Notes = "CapRover (/captain) not found; falling back to Docker compose scanner."
+		}
+	case "dokku":
+		panel = checkDokku(ctx)
+		if !panel.IsInstalled {
+			panel.Notes = "Dokku (/home/dokku) not found; falling back to Docker compose scanner."
+		}
+	case "kamal":
+		panel = checkKamal(ctx)
+		if !panel.IsInstalled {
+			panel.Notes = "Kamal containers not found; falling back to Docker compose scanner."
+		}
 	case "docker":
 		panel = checkGenericDocker(ctx)
 	default:
@@ -58,6 +74,12 @@ func (m *Manager) Scan(ctx context.Context, sourcePreference string) (*protocol.
 		projects, scanErr = ScanDokploy(ctx, panel.BasePath)
 	case "coolify":
 		projects, scanErr = ScanCoolify(ctx, panel.BasePath)
+	case "caprover":
+		projects, scanErr = ScanCapRover(ctx, panel.BasePath)
+	case "dokku":
+		projects, scanErr = ScanDokku(ctx, panel.BasePath)
+	case "kamal":
+		projects, scanErr = ScanKamal(ctx)
 	default:
 		projects, scanErr = ScanDockerCompose(ctx)
 	}

@@ -140,6 +140,7 @@ func shouldIgnoreProject(project, name string) bool {
 		"tug-agent", "tug-router", "tug-metrics",
 		"dokploy-traefik", "dokploy-postgres",
 		"coolify-proxy", "coolify-db", "coolify-redis", "coolify-realtime",
+		"kamal-proxy", "captain-captain", "captain-nginx", "captain-certbot",
 	}
 	for _, ign := range ignores {
 		if strings.Contains(p, ign) || strings.Contains(n, ign) {

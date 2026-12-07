@@ -144,6 +144,7 @@ func cliCommands() map[string]cliCommand {
 			follow, limit := parseLogsArgs(args)
 			return runLogs(follow, limit)
 		}},
+		"migrate": {run: runMigrate},
 		"disconnect": {
 			run:     func(cfg config.Config, _ []string) error { return runDisconnect(cfg) },
 			success: "Agent disconnected from dashboard. Run `tug init` to reconnect.",
@@ -659,6 +660,7 @@ func printHelp(version string) {
 	fmt.Println("  \033[1;37mstop\033[0m        Stop agent background service (`systemctl stop tug-agent`)")
 	fmt.Println("  \033[1;37mrestart\033[0m     Restart agent background service (`systemctl restart tug-agent`)")
 	fmt.Println("  \033[1;37mlogs\033[0m        Show last 100 agent log lines (`tug logs [-f] [n]`)")
+	fmt.Println("  \033[1;37mmigrate\033[0m     Detect & migrate from Dokploy, Coolify, CapRover, Dokku, Kamal (`tug migrate --scan`)")
 	fmt.Println("  \033[1;37mupdate\033[0m      Update agent binary to the latest release")
 	fmt.Println("  \033[1;37mdisconnect\033[0m  Disconnect agent from dashboard and reset token")
 	fmt.Println("  \033[1;37mremove\033[0m      Uninstall agent and remove systemd service")

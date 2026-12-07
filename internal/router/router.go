@@ -82,6 +82,19 @@ func (router *Router) Install(ctx context.Context, imageOverride string) ([]stri
 		return transcript.Lines(), err
 	}
 
+	if conflicts := router.findPortConflicts(ctx); len(conflicts) > 0 {
+		summaries := make([]string, 0, len(conflicts))
+		for _, c := range conflicts {
+			summaries = append(summaries, c.Summary())
+		}
+		return transcript.Fail(
+			"ports %d/%d are already occupied by: %s — stop the conflicting container(s) before starting TugRouter",
+			router.spec.HTTPPort,
+			router.spec.HTTPSPort,
+			strings.Join(summaries, ", "),
+		)
+	}
+
 	networkName := strings.TrimSpace(router.spec.Network)
 	if networkName == "" {
 		networkName = "tug-edge"

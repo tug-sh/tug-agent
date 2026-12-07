@@ -11,7 +11,7 @@ import (
 
 // PanelInfo holds detection results for a panel.
 type PanelInfo struct {
-	Name                string // "dokploy", "coolify", "docker", "none"
+	Name                string // "dokploy", "coolify", "caprover", "dokku", "kamal", "docker", "none"
 	Version             string
 	IsInstalled         bool
 	IsCompatible        bool
@@ -21,7 +21,7 @@ type PanelInfo struct {
 }
 
 // DetectPanel examines the host filesystem and running Docker containers to identify
-// if Dokploy, Coolify, or generic Docker Compose stacks are present.
+// if Dokploy, Coolify, CapRover, Dokku, Kamal, or generic Docker Compose stacks are present.
 func DetectPanel(ctx context.Context) PanelInfo {
 	// 1. Check Dokploy
 	if dok := checkDokploy(ctx); dok.IsInstalled {
@@ -33,7 +33,22 @@ func DetectPanel(ctx context.Context) PanelInfo {
 		return cool
 	}
 
-	// 3. Fallback to generic Docker Compose
+	// 3. Check CapRover
+	if capr := checkCapRover(ctx); capr.IsInstalled {
+		return capr
+	}
+
+	// 4. Check Dokku
+	if dokku := checkDokku(ctx); dokku.IsInstalled {
+		return dokku
+	}
+
+	// 5. Check Kamal
+	if kamal := checkKamal(ctx); kamal.IsInstalled {
+		return kamal
+	}
+
+	// 6. Fallback to generic Docker Compose
 	return checkGenericDocker(ctx)
 }
 
@@ -155,7 +170,9 @@ func DetectProxyStatus(ctx context.Context) protocol.ImportProxyStatus {
 		ports := parts[3]
 
 		isProxy := strings.Contains(name, "traefik") || strings.Contains(img, "traefik") ||
-			strings.Contains(name, "coolify-proxy") || strings.Contains(name, "dokploy-traefik")
+			strings.Contains(name, "coolify-proxy") || strings.Contains(name, "dokploy-traefik") ||
+			strings.Contains(name, "kamal-proxy") || strings.Contains(img, "kamal-proxy") ||
+			strings.Contains(name, "captain-nginx")
 
 		if isProxy {
 			status.TraefikRunning = true
@@ -168,6 +185,18 @@ func DetectProxyStatus(ctx context.Context) protocol.ImportProxyStatus {
 				status.Port443Bound = true
 			}
 			break
+		}
+	}
+
+	// Dokku runs host-level nginx instead of a containerized proxy.
+	if !status.TraefikRunning {
+		if _, err := os.Stat("/etc/nginx/conf.d/dokku.conf"); err == nil {
+			if err := exec.CommandContext(ctx, "pgrep", "-x", "nginx").Run(); err == nil {
+				status.TraefikRunning = true
+				status.ProxyName = "dokku-nginx (host)"
+				status.Port80Bound = true
+				status.Port443Bound = true
+			}
 		}
 	}
 

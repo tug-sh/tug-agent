@@ -11,7 +11,7 @@ import (
 func TestCliCommandsCoverDocumentedCommands(t *testing.T) {
 	documented := []string{
 		"init", "start", "status", "stop", "restart",
-		"logs", "update", "disconnect", "remove", "version", "help",
+		"logs", "migrate", "update", "disconnect", "remove", "version", "help",
 	}
 	table := cliCommands()
 	for _, command := range documented {
@@ -75,5 +75,20 @@ func TestParseLogsLimitIgnoresSubcommand(t *testing.T) {
 	}
 	if got := parseLogsLimit([]string{"logs", "50"}); got != 50 {
 		t.Errorf("parseLogsLimit() = %d, want 50", got)
+	}
+}
+
+func TestParseMigrateArgs(t *testing.T) {
+	opts := parseMigrateArgs([]string{"migrate", "apply", "--source=dokku", "--project=api", "--project", "web", "--disable-old-proxy", "--json", "-y"})
+	if !opts.apply || opts.source != "dokku" || !opts.disableOldProxy || !opts.asJSON || !opts.yes {
+		t.Fatalf("unexpected migrate opts: %+v", opts)
+	}
+	if len(opts.projects) != 2 || opts.projects[0] != "api" || opts.projects[1] != "web" {
+		t.Fatalf("unexpected project filter: %+v", opts.projects)
+	}
+
+	def := parseMigrateArgs([]string{"migrate"})
+	if def.apply || def.source != "auto" || def.asJSON {
+		t.Fatalf("unexpected default migrate opts: %+v", def)
 	}
 }
